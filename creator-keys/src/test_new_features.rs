@@ -1,7 +1,7 @@
 #![cfg(test)]
 
 use crate::{ContractError, CreatorKeysContract, CreatorKeysContractClient, RegisterCreatorParams};
-use soroban_sdk::{testutils::Address as _, Address, Env, String};
+use soroban_sdk::{testutils::Address as _, Address, Env, String, Vec};
 
 fn setup_test() -> (Env, CreatorKeysContractClient<'static>, Address, Address) {
     let env = Env::default();
@@ -189,4 +189,170 @@ fn test_key_burn_reduces_supply_and_balance() {
     let supply_after = client.get_creator_supply(&creator);
     assert_eq!(balance_after, 0);
     assert_eq!(supply_after, 0);
+}
+
+// ============================================================================
+// Anti-bot per-wallet buy cooldown tests
+// ============================================================================
+
+#[test]
+fn test_buy_cooldown_default_disabled() {
+    let (env, client, admin, _treasury) = setup_test();
+    let creator = Address::generate(&env);
+    register_creator(&env, &client, &creator);
+    client.set_circuit_breaker_threshold(&admin, &500u32);
+
+    // Default cooldown is 0 (disabled)
+    assert_eq!(client.get_buy_cooldown(&creator), 0);
+
+    // Two buys by same wallet succeed immediately
+    let buyer = Address::generate(&env);
+    let s1 = client.buy_key(&creator, &buyer, &1000i128, &None);
+    assert_eq!(s1, 1);
+    let s2 = client.buy_key(&creator, &buyer, &1000i128, &None);
+    assert_eq!(s2, 2);
+}
+
+#[test]
+fn test_buy_cooldown_blocks_repurchase() {
+    let (env, client, admin, _treasury) = setup_test();
+    let creator = Address::generate(&env);
+    register_creator(&env, &client, &creator);
+    client.set_circuit_breaker_threshold(&admin, &500u32);
+
+    client.set_buy_cooldown(&creator, &10u32);
+    assert_eq!(client.get_buy_cooldown(&creator), 10);
+
+    let buyer = Address::generate(&env);
+    let s1 = client.buy_key(&creator, &buyer, &1000i128, &None);
+    assert_eq!(s1, 1);
+
+    // Immediate second buy is blocked
+    let result = client.try_buy_key(&creator, &buyer, &1000i128, &None);
+    assert_eq!(result, Err(Ok(ContractError::CooldownActive)));
+}
+
+#[test]
+fn test_buy_cooldown_too_long_rejected() {
+    let (env, _client, _admin, _treasury) = setup_test();
+    let creator = Address::generate(&env);
+    register_creator(&env, &_client, &creator);
+
+    // > 720 rejected
+    let res = _client.try_set_buy_cooldown(&creator, &721u32);
+    assert_eq!(res, Err(Ok(ContractError::CooldownTooLong)));
+
+    // Exactly 720 accepted
+    _client.set_buy_cooldown(&creator, &720u32);
+    assert_eq!(_client.get_buy_cooldown(&creator), 720);
+}
+
+#[test]
+fn test_buy_cooldown_unauthorized_non_creator() {
+    let (env, client, _admin, _treasury) = setup_test();
+    let creator = Address::generate(&env);
+    register_creator(&env, &client, &creator);
+
+    let non_creator = Address::generate(&env);
+    let res = client.try_set_buy_cooldown(&non_creator, &10u32);
+    assert_eq!(res, Err(Ok(ContractError::NotRegistered)));
+}
+
+#[test]
+fn test_buy_cooldown_independent_per_wallet() {
+    let (env, client, admin, _treasury) = setup_test();
+    let creator = Address::generate(&env);
+    register_creator(&env, &client, &creator);
+    client.set_circuit_breaker_threshold(&admin, &500u32);
+
+    client.set_buy_cooldown(&creator, &10u32);
+
+    let buyer1 = Address::generate(&env);
+    let buyer2 = Address::generate(&env);
+
+    // buyer1 buys
+    let s1 = client.buy_key(&creator, &buyer1, &1000i128, &None);
+    assert_eq!(s1, 1);
+
+    // buyer2 can buy (different wallet, no cooldown hit)
+    let s2 = client.buy_key(&creator, &buyer2, &1000i128, &None);
+    assert_eq!(s2, 2);
+
+    // buyer1 is still blocked
+    let res = client.try_buy_key(&creator, &buyer1, &1000i128, &None);
+    assert_eq!(res, Err(Ok(ContractError::CooldownActive)));
+
+    // buyer2 can buy again (different wallet, still no cooldown hit)
+    let s3 = client.buy_key(&creator, &buyer2, &1000i128, &None);
+    assert_eq!(s3, 3);
+}
+
+#[test]
+fn test_buy_cooldown_expiry_after_ledger_advances() {
+    let (env, client, admin, _treasury) = setup_test();
+    let creator = Address::generate(&env);
+    register_creator(&env, &client, &creator);
+    client.set_circuit_breaker_threshold(&admin, &500u32);
+
+    client.set_buy_cooldown(&creator, &5u32);
+
+    let buyer = Address::generate(&env);
+    let s1 = client.buy_key(&creator, &buyer, &1000i128, &None);
+    assert_eq!(s1, 1);
+
+    // Advance 3 ledgers (not enough)
+    env.ledger().with_mut(|li| {
+        li.sequence_number = li.sequence_number + 3;
+    });
+    let res = client.try_buy_key(&creator, &buyer, &1000i128, &None);
+    assert_eq!(res, Err(Ok(ContractError::CooldownActive)));
+
+    // Advance 2 more (total +5, cooldown expired)
+    env.ledger().with_mut(|li| {
+        li.sequence_number = li.sequence_number + 2;
+    });
+    let s2 = client.buy_key(&creator, &buyer, &1000i128, &None);
+    assert_eq!(s2, 2);
+}
+
+#[test]
+fn test_buy_cooldown_zero_disables_explicitly() {
+    let (env, client, admin, _treasury) = setup_test();
+    let creator = Address::generate(&env);
+    register_creator(&env, &client, &creator);
+    client.set_circuit_breaker_threshold(&admin, &500u32);
+
+    let buyer = Address::generate(&env);
+
+    // Set then clear cooldown
+    client.set_buy_cooldown(&creator, &10u32);
+    client.set_buy_cooldown(&creator, &0u32);
+    assert_eq!(client.get_buy_cooldown(&creator), 0);
+
+    // Two buys succeed immediately
+    let s1 = client.buy_key(&creator, &buyer, &1000i128, &None);
+    assert_eq!(s1, 1);
+    let s2 = client.buy_key(&creator, &buyer, &1000i128, &None);
+    assert_eq!(s2, 2);
+}
+
+#[test]
+fn test_batch_buy_cooldown_enforcement() {
+    let (env, client, admin, _treasury) = setup_test();
+    let creator = Address::generate(&env);
+    register_creator(&env, &client, &creator);
+    client.set_circuit_breaker_threshold(&admin, &500u32);
+
+    client.set_buy_cooldown(&creator, &10u32);
+
+    let buyer = Address::generate(&env);
+    let orders = Vec::from_array(&env, [(creator.clone(), 1u32)]);
+
+    // First batch buy succeeds
+    let results = client.batch_buy(&buyer, &orders);
+    assert_eq!(results.len(), 1);
+
+    // Immediate second batch buy fails with CooldownActive
+    let res = client.try_batch_buy(&buyer, &orders);
+    assert_eq!(res, Err(Ok(ContractError::CooldownActive)));
 }

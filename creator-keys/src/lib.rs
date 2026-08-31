@@ -77,6 +77,8 @@ pub enum ContractError {
     MaxHoldingExceeded = 51,
     LockupPeriodActive = 52,
     InvalidHolderCap = 53,
+    CooldownActive = 54,
+    CooldownTooLong = 55,
 }
 
 /// Errors raised by the staking lifecycle entrypoints
@@ -547,6 +549,14 @@ pub mod constants {
         pub fn quorum_bps(creator: &Address) -> DataKey {
             DataKey::QuorumBps(creator.clone())
         }
+
+        pub fn cooldown_ledgers(key_id: &Address) -> DataKey {
+            DataKey::CooldownLedgers(key_id.clone())
+        }
+
+        pub fn last_buy_ledger(key_id: &Address, wallet: &Address) -> DataKey {
+            DataKey::LastBuyLedger(key_id.clone(), wallet.clone())
+        }
     }
 
     fn creator_key(creator: &Address) -> DataKey {
@@ -695,6 +705,9 @@ pub const CREATOR_TTL_LEDGERS: u32 = 6311520; // ~2 years at 5s per ledger
 /// performed (via Soroban's `extend_ttl` SDK call, which is a no-op when the
 /// entry already has a healthy expiration), but no event is emitted.
 pub const TTL_EXTENSION_THRESHOLD: u32 = 100;
+
+/// Maximum allowed per-wallet buy cooldown in ledgers (~1 hour at 5s per ledger).
+pub const MAX_BUY_COOLDOWN_LEDGERS: u32 = 720;
 
 /// TTL (time-to-live) extension decision logic.
 ///
@@ -923,6 +936,10 @@ pub enum DataKey {
     GlobalPauseVote(Address),
     GlobalResumeVote(Address),
     SelfFrozenBalance(Address, Address),
+    /// Per-creator anti-bot buy cooldown window in ledgers (defaults to 0 = disabled).
+    CooldownLedgers(Address),
+    /// Ledger sequence of the buyer's most recent buy for the creator.
+    LastBuyLedger(Address, Address),
 }
 
 /// Time-locked key allocation for creator self-vesting.
@@ -2567,6 +2584,40 @@ impl CreatorKeysContract {
         let mut profile: CreatorProfile = read_registered_creator_profile(&env, &creator)?;
         assert_whitelist_allows_buy(&env, &profile, &buyer)?;
 
+        // Anti-bot per-wallet buy cooldown check.
+        let cooldown_key = constants::storage::cooldown_ledgers(&creator);
+        let cooldown_ledgers: u32 = env
+            .storage()
+            .persistent()
+            .get(&cooldown_key)
+            .unwrap_or(0);
+        if cooldown_ledgers > 0 {
+            let last_buy_key = constants::storage::last_buy_ledger(&creator, &buyer);
+            if let Some(last_buy) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, u32>(&last_buy_key)
+            {
+                let current_ledger = env.ledger().sequence();
+                let unlock_at = last_buy
+                    .checked_add(cooldown_ledgers)
+                    .ok_or(ContractError::Overflow)?;
+                if current_ledger < unlock_at {
+                    env.events().publish(
+                        events::cooldown_blocked_topics(&creator, &buyer),
+                        events::CooldownBlockedEvent {
+                            key_id: creator.clone(),
+                            wallet: buyer.clone(),
+                            last_buy_ledger: last_buy,
+                            unlock_at,
+                            current_ledger,
+                        },
+                    );
+                    return Err(ContractError::CooldownActive);
+                }
+            }
+        }
+
         let auction_config_key = constants::storage::auction_config(&creator);
         let mut auction_config: Option<AuctionConfig> =
             env.storage().persistent().get(&auction_config_key);
@@ -2726,6 +2777,14 @@ impl CreatorKeysContract {
             .persistent()
             .set(&last_buy_key, &env.ledger().timestamp());
         extend_key_ttl_to_full_window(&env, &last_buy_key);
+
+        // Record the purchase ledger on the holder's entry so buys can enforce
+        // the anti-bot per-wallet buy cooldown window.
+        let cd_last_key = constants::storage::last_buy_ledger(&creator, &buyer);
+        env.storage()
+            .persistent()
+            .set(&cd_last_key, &env.ledger().sequence());
+        extend_key_ttl_to_full_window(&env, &cd_last_key);
 
         // Deduct the protocol trade fee before computing the creator payout so
         // the fee collector is paid ahead of every other participant. A share
@@ -5899,6 +5958,43 @@ impl CreatorKeysContract {
         Ok(())
     }
 
+    /// Sets the anti-bot per-wallet buy cooldown (in ledgers) for a creator's keys.
+    ///
+    /// Creator-only. `cooldown_ledgers` must be in the inclusive range `0..=720`
+    /// (roughly one hour at 5 seconds per ledger). A value of `0` disables the
+    /// cooldown. While a cooldown is active, a wallet that bought keys for this
+    /// creator must wait the configured number of ledgers before buying again.
+    pub fn set_buy_cooldown(
+        env: Env,
+        key_id: Address,
+        cooldown_ledgers: u32,
+    ) -> Result<(), ContractError> {
+        key_id.require_auth();
+        let profile = read_registered_creator_profile(&env, &key_id)?;
+        if profile.creator != key_id {
+            return Err(ContractError::Unauthorized);
+        }
+
+        if cooldown_ledgers > MAX_BUY_COOLDOWN_LEDGERS {
+            return Err(ContractError::CooldownTooLong);
+        }
+
+        let cooldown_key = constants::storage::cooldown_ledgers(&key_id);
+        env.storage()
+            .persistent()
+            .set(&cooldown_key, &cooldown_ledgers);
+        extend_key_ttl_to_full_window(&env, &cooldown_key);
+
+        Ok(())
+    }
+
+    /// Read-only view: returns the configured buy cooldown (in ledgers) for a
+    /// creator's keys. Returns `0` when no cooldown has been set.
+    pub fn get_buy_cooldown(env: Env, key_id: Address) -> u32 {
+        let cooldown_key = constants::storage::cooldown_ledgers(&key_id);
+        env.storage().persistent().get(&cooldown_key).unwrap_or(0)
+    }
+
     pub fn get_referral_earnings(env: Env, address: Address) -> i128 {
         let ref_key = constants::storage::referral_earnings(&address);
         env.storage().persistent().get(&ref_key).unwrap_or(0)
@@ -6463,6 +6559,40 @@ impl CreatorKeysContract {
             let mut profile: CreatorProfile = read_registered_creator_profile(&env, &creator)?;
             assert_whitelist_allows_buy(&env, &profile, &buyer)?;
 
+            // Anti-bot per-wallet buy cooldown check.
+            let cooldown_key = constants::storage::cooldown_ledgers(&creator);
+            let cooldown_ledgers: u32 = env
+                .storage()
+                .persistent()
+                .get(&cooldown_key)
+                .unwrap_or(0);
+            if cooldown_ledgers > 0 {
+                let last_buy_key = constants::storage::last_buy_ledger(&creator, &buyer);
+                if let Some(last_buy) = env
+                    .storage()
+                    .persistent()
+                    .get::<DataKey, u32>(&last_buy_key)
+                {
+                    let current_ledger = env.ledger().sequence();
+                    let unlock_at = last_buy
+                        .checked_add(cooldown_ledgers)
+                        .ok_or(ContractError::Overflow)?;
+                    if current_ledger < unlock_at {
+                        env.events().publish(
+                            events::cooldown_blocked_topics(&creator, &buyer),
+                            events::CooldownBlockedEvent {
+                                key_id: creator.clone(),
+                                wallet: buyer.clone(),
+                                last_buy_ledger: last_buy,
+                                unlock_at,
+                                current_ledger,
+                            },
+                        );
+                        return Err(ContractError::CooldownActive);
+                    }
+                }
+            }
+
             let mut order_price: i128 = 0;
 
             let mut i = 0u32;
@@ -6523,6 +6653,14 @@ impl CreatorKeysContract {
 
                 i += 1;
             }
+
+            // Record the purchase ledger on the holder's entry so future buys
+            // can enforce the anti-bot per-wallet buy cooldown window.
+            let cd_last_key = constants::storage::last_buy_ledger(&creator, &buyer);
+            env.storage()
+                .persistent()
+                .set(&cd_last_key, &env.ledger().sequence());
+            extend_key_ttl_to_full_window(&env, &cd_last_key);
 
             env.events().publish(
                 events::buy_event_topics(&creator, &buyer),

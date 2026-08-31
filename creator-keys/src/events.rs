@@ -1437,3 +1437,41 @@ pub struct LaunchPenaltySetEvent {
 pub fn launch_penalty_set_topics(creator: &Address) -> (Symbol, Address) {
     (LAUNCH_PENALTY_SET_EVENT_NAME, creator.clone())
 }
+
+// ============================================================================
+// Anti-bot per-wallet buy cooldown
+// ============================================================================
+
+/// Event name for a buy blocked by the per-wallet buy cooldown window.
+pub const COOLDOWN_BLOCKED_EVENT_NAME: Symbol = symbol_short!("cd_block");
+
+/// Stable cooldown blocked event payload for downstream indexers.
+///
+/// Event shape:
+/// - topics: `(COOLDOWN_BLOCKED_EVENT_NAME, key_id, wallet)`
+/// - data: `CooldownBlockedEvent`
+///
+/// Emitted when a buy is rejected because the buyer's most recent purchase for
+/// the creator falls inside the configured cooldown window.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[contracttype]
+pub struct CooldownBlockedEvent {
+    /// Creator whose keys the buyer attempted to purchase.
+    pub key_id: Address,
+    /// Buyer whose purchase was rejected.
+    pub wallet: Address,
+    /// Ledger sequence of the wallet's most recent buy.
+    pub last_buy_ledger: u32,
+    /// Ledger sequence at which the cooldown expires (exclusive).
+    pub unlock_at: u32,
+    /// Ledger sequence at rejection.
+    pub current_ledger: u32,
+}
+
+/// Shared cooldown blocked event topics tuple.
+pub fn cooldown_blocked_topics(
+    key_id: &Address,
+    wallet: &Address,
+) -> (Symbol, Address, Address) {
+    (COOLDOWN_BLOCKED_EVENT_NAME, key_id.clone(), wallet.clone())
+}
